@@ -178,20 +178,15 @@ async fn handle_command(
     comfyui_url: Arc<String>,
     active_users: Arc<Mutex<HashSet<UserId>>>,
 ) -> ResponseResult<()> {
-    let user_name = msg.from.as_ref()
-        .map(|u| u.username.clone().unwrap_or_else(|| u.first_name.clone()))
-        .unwrap_or_else(|| "unknown".to_string());
-    let user_id = msg.from.as_ref().map(|u| u.id.0).unwrap_or(0);
-    
     match cmd {
         Command::Help => {
-            info!("User {} ({}) requested /help", user_name, user_id);
+            info!("Someone requested /help");
             bot.send_message(msg.chat.id, Command::descriptions().to_string())
                 .reply_to(msg.id)
                 .await?;
         }
         Command::Start => {
-            info!("User {} ({}) requested /start", user_name, user_id);
+            info!("Someone requested /start");
             bot.send_message(
                 msg.chat.id,
                 "Welcome! Use /image <prompt> to create images.\n\
@@ -216,7 +211,7 @@ async fn handle_command(
             {
                 let users = active_users.lock().await;
                 if users.contains(&user_id) {
-                    info!("User {} ({}) rate limited - already generating", user_name, user_id.0);
+                    info!("Someone rate limited - already generating");
                     bot.send_message(msg.chat.id, "You already have an image generating. Please wait for it to finish.")
                         .reply_to(msg.id)
                         .await?;
@@ -248,7 +243,7 @@ async fn handle_command(
             };
             
             if prompt.is_empty() {
-                info!("User {} ({}) /image with empty prompt", user_name, user_id.0);
+                info!("Someone /image with empty prompt");
                 // Remove user from active set
                 let mut users = active_users.lock().await;
                 users.remove(&user_id);
@@ -260,8 +255,8 @@ async fn handle_command(
             }
             
             info!(
-                "User {} ({}) /image '{}'",
-                user_name, user_id.0, prompt
+                "Someone generated image: '{}'",
+                prompt
             );
             
             // Get current queue size
