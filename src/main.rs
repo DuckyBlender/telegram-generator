@@ -8,15 +8,17 @@ use log::{debug, error, info};
 use reqwest;
 use rand::Rng;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::env;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use teloxide::{
     prelude::*,
     sugar::request::RequestReplyExt,
-    types::{ChatAction, InputFile, ParseMode},
+    types::{ChatAction, InputFile, ParseMode, UserId},
     utils::command::BotCommands,
 };
+use tokio::sync::Mutex;
 
 const STEPS: u32 = 8;
 const WIDTH: u32 = 1024;
@@ -36,7 +38,7 @@ fn setup_logging() -> Result<(), fern::InitError> {
                 message
             ))
         })
-        .level(log::LevelFilter::Debug)
+        .level(log::LevelFilter::Info)
         .chain(std::io::stdout())
         .chain(log_file)
         .apply()?;
@@ -176,14 +178,22 @@ async fn handle_command(
     cmd: Command,
     workflow: Arc<Value>,
     comfyui_url: Arc<String>,
+    active_users: Arc<Mutex<HashSet<UserId>>>,
 ) -> ResponseResult<()> {
+    let user_name = msg.from.as_ref()
+        .map(|u| u.username.clone().unwrap_or_else(|| u.first_name.clone()))
+        .unwrap_or_else(|| "unknown".to_string());
+    let user_id = msg.from.as_ref().map(|u| u.id.0).unwrap_or(0);
+    
     match cmd {
         Command::Help => {
+            info!("User {} ({}) requested /help", user_name, user_id);
             bot.send_message(msg.chat.id, Command::descriptions().to_string())
                 .reply_to(msg.id)
                 .await?;
         }
         Command::Start => {
+            info!("User {} ({}) requested /start", user_name, user_id);
             bot.send_message(
                 msg.chat.id,
                 "Welcome! Use /generate <prompt> to create images.\n\
@@ -193,6 +203,35 @@ async fn handle_command(
             .await?;
         }
         Command::Generate(args) => {
+            // Check if user is provided (needed for rate limiting)
+            let user_id = match msg.from.as_ref() {
+                Some(user) => user.id,
+                None => {
+                    bot.send_message(msg.chat.id, "Could not identify user")
+                        .reply_to(msg.id)
+                        .await?;
+                    return Ok(());
+                }
+            };
+            
+            // Check if user already has an active generation
+            {
+                let users = active_users.lock().await;
+                if users.contains(&user_id) {
+                    info!("User {} ({}) rate limited - already generating", user_name, user_id.0);
+                    bot.send_message(msg.chat.id, "You already have an image generating. Please wait for it to finish.")
+                        .reply_to(msg.id)
+                        .await?;
+                    return Ok(());
+                }
+            }
+            
+            // Mark user as active
+            {
+                let mut users = active_users.lock().await;
+                users.insert(user_id);
+            }
+            
             let prompt = args.trim().to_string();
             
             // If prompt is empty, try to get it from the replied message
@@ -211,6 +250,11 @@ async fn handle_command(
             };
             
             if prompt.is_empty() {
+                info!("User {} ({}) /generate with empty prompt", user_name, user_id.0);
+                // Remove user from active set
+                let mut users = active_users.lock().await;
+                users.remove(&user_id);
+                
                 bot.send_message(msg.chat.id, "Please provide a prompt or reply to a message with /generate")
                     .reply_to(msg.id)
                     .await?;
@@ -218,18 +262,18 @@ async fn handle_command(
             }
             
             info!(
-                "Generating image for user {} with prompt: '{}'",
-                msg.chat.id, prompt
+                "User {} ({}) /generate '{}'",
+                user_name, user_id.0, prompt
             );
             
             // Get current queue size
             let queue_size = get_queue_size(&comfyui_url).await;
-            let eta_seconds = (queue_size + 1) * ETA_SECONDS_PER_IMAGE;
             
             let queue_info = if queue_size > 0 {
+                let eta_seconds = (queue_size + 1) * ETA_SECONDS_PER_IMAGE;
                 format!("Queue: {} | ETA: ~{}s", queue_size + 1, eta_seconds)
             } else {
-                format!("ETA: ~{}s", eta_seconds)
+                format!("ETA: ~{}s", ETA_SECONDS_PER_IMAGE)
             };
             
             let generating_msg = bot.send_message(
@@ -240,16 +284,37 @@ async fn handle_command(
             .reply_to(msg.id)
             .await?;
             
-            // Start typing indicator loop in background
+            // Start combined typing indicator and queue update loop
             let typing_active = Arc::new(AtomicBool::new(true));
             let typing_active_clone = typing_active.clone();
             let bot_clone = bot.clone();
             let chat_id = msg.chat.id;
+            let generating_msg_id = generating_msg.id;
+            let comfyui_url_clone = comfyui_url.clone();
+            let prompt_clone = prompt.clone();
             
             let typing_handle = tokio::spawn(async move {
+                let mut last_queue_size: Option<u32> = None;
+                
                 while typing_active_clone.load(Ordering::Relaxed) {
-                    let _ = bot_clone.send_chat_action(chat_id, ChatAction::UploadPhoto).await;
-                    tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+                    let _ = bot_clone.send_chat_action(chat_id, ChatAction::Typing).await;
+                    
+                    // Check queue and update message if changed
+                    let current_queue = get_queue_size(&comfyui_url_clone).await;
+                    // Only update if queue changed and there are others ahead (current_queue > 1 means others waiting)
+                    if last_queue_size != Some(current_queue) && current_queue > 1 {
+                        last_queue_size = Some(current_queue);
+                        let eta = current_queue * ETA_SECONDS_PER_IMAGE;
+                        let _ = bot_clone.edit_message_text(
+                            chat_id,
+                            generating_msg_id,
+                            format!("Generating <code>{}</code>\nQueue: <code>{}</code> | ETA: <code>~{}s</code>", prompt_clone, current_queue, eta),
+                        )
+                        .parse_mode(ParseMode::Html)
+                        .await;
+                    }
+                    
+                    tokio::time::sleep(tokio::time::Duration::from_secs(3)).await;
                 }
             });
             
@@ -258,6 +323,12 @@ async fn handle_command(
             // Stop typing indicator
             typing_active.store(false, Ordering::Relaxed);
             typing_handle.abort();
+            
+            // Remove user from active set
+            {
+                let mut users = active_users.lock().await;
+                users.remove(&user_id);
+            }
             
             // Send one final "uploading photo" status before sending the image
             let _ = bot.send_chat_action(msg.chat.id, ChatAction::UploadPhoto).await;
@@ -305,6 +376,7 @@ async fn main() {
     
     let workflow = Arc::new(load_workflow());
     let comfyui_url = Arc::new(comfyui_url);
+    let active_users: Arc<Mutex<HashSet<UserId>>> = Arc::new(Mutex::new(HashSet::new()));
     
     let bot = Bot::new(bot_token);
     
@@ -320,10 +392,12 @@ async fn main() {
         .endpoint({
             let workflow = workflow.clone();
             let comfyui_url = comfyui_url.clone();
+            let active_users = active_users.clone();
             move |bot: Bot, msg: Message, cmd: Command| {
                 let workflow = workflow.clone();
                 let comfyui_url = comfyui_url.clone();
-                async move { handle_command(bot, msg, cmd, workflow, comfyui_url).await }
+                let active_users = active_users.clone();
+                async move { handle_command(bot, msg, cmd, workflow, comfyui_url, active_users).await }
             }
         });
     
