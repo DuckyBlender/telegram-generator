@@ -4,7 +4,8 @@ use comfyui_client::{
 };
 use dotenvy::dotenv;
 use futures_util::StreamExt;
-use log::{debug, error, info, warn};
+use log::{debug, error, info};
+use reqwest;
 use rand::Rng;
 use serde_json::{json, Value};
 use std::env;
@@ -13,13 +14,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use teloxide::{
     prelude::*,
     sugar::request::RequestReplyExt,
-    types::{ChatAction, InputFile},
+    types::{ChatAction, InputFile, ParseMode},
     utils::command::BotCommands,
 };
 
 const STEPS: u32 = 8;
 const WIDTH: u32 = 1024;
 const HEIGHT: u32 = 1024;
+const ETA_SECONDS_PER_IMAGE: u32 = 12;
 
 fn setup_logging() -> Result<(), fern::InitError> {
     let log_file = fern::log_file("telegram-generator.log")?;
@@ -44,6 +46,20 @@ fn setup_logging() -> Result<(), fern::InitError> {
 fn load_workflow() -> Value {
     let workflow_str = include_str!("../workflows/image_z_image_turbo_api.json");
     serde_json::from_str(workflow_str).expect("Failed to parse workflow JSON")
+}
+
+async fn get_queue_size(comfyui_url: &str) -> u32 {
+    let url = format!("{}/queue", comfyui_url);
+    if let Ok(resp) = reqwest::get(&url).await {
+        if let Ok(json) = resp.json::<Value>().await {
+            // queue_running is array of currently running items
+            // queue_pending is array of pending items
+            let running = json["queue_running"].as_array().map(|a| a.len()).unwrap_or(0);
+            let pending = json["queue_pending"].as_array().map(|a| a.len()).unwrap_or(0);
+            return (running + pending) as u32;
+        }
+    }
+    0
 }
 
 fn modify_workflow(workflow: &Value, prompt: &str) -> String {
@@ -100,21 +116,13 @@ async fn generate_image(
         
         match ev {
             Event::Comfy(comfy_event) => match comfy_event {
-                ComfyEvent::Status { data, sid } => {
-                    debug!("Status event: {:?}, sid: {:?}", data, sid);
-                }
-                ComfyEvent::ExecutionStart { data } => {
-                    debug!("Execution started: {:?}", data);
-                }
-                ComfyEvent::ExecutionCached { data } => {
-                    debug!("Execution cached: {:?}", data);
-                }
+                ComfyEvent::Status { .. } => {}
+                ComfyEvent::ExecutionStart { .. } => {}
+                ComfyEvent::ExecutionCached { .. } => {}
                 ComfyEvent::Progress { data } => {
-                    debug!("Progress: {:?}", data);
+                    info!("Progress: {}/{}", data.value, data.max);
                 }
-                ComfyEvent::Executing { data } => {
-                    debug!("Executing: {:?}", data);
-                }
+                ComfyEvent::Executing { .. } => {}
                 ComfyEvent::Executed { data } => {
                     debug!("Executed: {:?}", data);
                     
@@ -141,18 +149,10 @@ async fn generate_image(
                     error!("Execution interrupted: {:?}", data);
                     return Err(format!("Execution interrupted: {:?}", data));
                 }
-                ComfyEvent::Unknown(event) => {
-                    if event["type"] != json!("crystools.monitor") {
-                        warn!("Unknown event: {:?}", event);
-                    }
-                }
+                ComfyEvent::Unknown(_) => {}
             },
-            Event::Connection(event) => {
-                warn!("Connection event: {:?}", event);
-            }
-            _ => {
-                warn!("Unhandled event type");
-            }
+            Event::Connection(_) => {}
+            _ => {}
         }
     }
     
@@ -222,10 +222,21 @@ async fn handle_command(
                 msg.chat.id, prompt
             );
             
-            bot.send_message(
+            // Get current queue size
+            let queue_size = get_queue_size(&comfyui_url).await;
+            let eta_seconds = (queue_size + 1) * ETA_SECONDS_PER_IMAGE;
+            
+            let queue_info = if queue_size > 0 {
+                format!("Queue: {} | ETA: ~{}s", queue_size + 1, eta_seconds)
+            } else {
+                format!("ETA: ~{}s", eta_seconds)
+            };
+            
+            let generating_msg = bot.send_message(
                 msg.chat.id,
-                format!("🎨 Generating image...\nPrompt: {}", prompt),
+                format!("Generating <code>{}</code>\n{}", prompt, queue_info),
             )
+            .parse_mode(ParseMode::Html)
             .reply_to(msg.id)
             .await?;
             
@@ -251,16 +262,20 @@ async fn handle_command(
             // Send one final "uploading photo" status before sending the image
             let _ = bot.send_chat_action(msg.chat.id, ChatAction::UploadPhoto).await;
             
+            // Delete the "Generating" message
+            let _ = bot.delete_message(msg.chat.id, generating_msg.id).await;
+            
             match result {
                 Ok(image_data) => {
                     bot.send_photo(msg.chat.id, InputFile::memory(image_data).file_name("generated.png"))
-                        .caption(format!("✨ Generated: {}", prompt))
+                        .caption(prompt)
+                        .parse_mode(ParseMode::Html)
                         .reply_to(msg.id)
                         .await?;
                 }
                 Err(e) => {
                     error!("Failed to generate image: {}", e);
-                    bot.send_message(msg.chat.id, format!("❌ Failed to generate image: {}", e))
+                    bot.send_message(msg.chat.id, format!("Failed to generate image: {}", e))
                         .reply_to(msg.id)
                         .await?;
                 }
@@ -315,6 +330,9 @@ async fn main() {
     info!("Bot is running...");
     
     Dispatcher::builder(bot, handler)
+        // Use update ID as distribution key so all updates are handled concurrently
+        .default_handler(|_| async {})
+        .distribution_function(|_| None::<std::convert::Infallible>)
         .enable_ctrlc_handler()
         .build()
         .dispatch()

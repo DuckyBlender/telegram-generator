@@ -1700,6 +1700,7 @@ dependencies = [
  "futures-util",
  "log",
  "rand",
+ "reqwest",
  "serde",
  "serde_json",
  "teloxide",

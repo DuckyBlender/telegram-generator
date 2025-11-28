@@ -15,3 +15,4 @@ fern = { version = "0.7", features = ["colored"] }
 chrono = "0.4"
 dotenvy = "0.15"
 rand = "0.9"
+reqwest = { version = "0.12", features = ["json"] }
