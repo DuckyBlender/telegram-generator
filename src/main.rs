@@ -164,7 +164,7 @@ async fn generate_image(
 enum Command {
     #[command(description = "display this help message")]
     Help,
-    #[command(description = "generate an image. Usage: /image <prompt> (or reply to a message)", aliases = ["img", "zimage", "zimg"])]
+    #[command(description = "generate an image using zimage-flash", aliases = ["img", "zimage", "zimg"])]
     Image(String),
     #[command(description = "start the bot")]
     Start,
