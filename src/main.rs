@@ -5,7 +5,6 @@ use comfyui_client::{
 use dotenvy::dotenv;
 use futures_util::StreamExt;
 use log::{debug, error, info};
-use reqwest;
 use rand::Rng;
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -26,7 +25,7 @@ const HEIGHT: u32 = 1024;
 const ETA_SECONDS_PER_IMAGE: u32 = 12;
 
 fn setup_logging() -> Result<(), fern::InitError> {
-    let log_file = fern::log_file("telegram-generator.log")?;
+    let log_file = fern::log_file("history.log")?;
     
     fern::Dispatch::new()
         .format(|out, message, record| {
@@ -52,15 +51,14 @@ fn load_workflow() -> Value {
 
 async fn get_queue_size(comfyui_url: &str) -> u32 {
     let url = format!("{}/queue", comfyui_url);
-    if let Ok(resp) = reqwest::get(&url).await {
-        if let Ok(json) = resp.json::<Value>().await {
+    if let Ok(resp) = reqwest::get(&url).await
+        && let Ok(json) = resp.json::<Value>().await {
             // queue_running is array of currently running items
             // queue_pending is array of pending items
             let running = json["queue_running"].as_array().map(|a| a.len()).unwrap_or(0);
             let pending = json["queue_pending"].as_array().map(|a| a.len()).unwrap_or(0);
             return (running + pending) as u32;
         }
-    }
     0
 }
 
@@ -166,8 +164,8 @@ async fn generate_image(
 enum Command {
     #[command(description = "display this help message")]
     Help,
-    #[command(description = "generate an image. Usage: /generate <prompt> (or reply to a message)")]
-    Generate(String),
+    #[command(description = "generate an image. Usage: /image <prompt> (or reply to a message)", aliases = ["img", "zimage", "zimg"])]
+    Image(String),
     #[command(description = "start the bot")]
     Start,
 }
@@ -196,13 +194,13 @@ async fn handle_command(
             info!("User {} ({}) requested /start", user_name, user_id);
             bot.send_message(
                 msg.chat.id,
-                "Welcome! Use /generate <prompt> to create images.\n\
-                 You can also reply to a message with /generate to use that text as the prompt.",
+                "Welcome! Use /image <prompt> to create images.\n\
+                 You can also reply to a message with /image to use that text as the prompt.",
             )
             .reply_to(msg.id)
             .await?;
         }
-        Command::Generate(args) => {
+        Command::Image(args) => {
             // Check if user is provided (needed for rate limiting)
             let user_id = match msg.from.as_ref() {
                 Some(user) => user.id,
@@ -250,19 +248,19 @@ async fn handle_command(
             };
             
             if prompt.is_empty() {
-                info!("User {} ({}) /generate with empty prompt", user_name, user_id.0);
+                info!("User {} ({}) /image with empty prompt", user_name, user_id.0);
                 // Remove user from active set
                 let mut users = active_users.lock().await;
                 users.remove(&user_id);
                 
-                bot.send_message(msg.chat.id, "Please provide a prompt or reply to a message with /generate")
+                bot.send_message(msg.chat.id, "Please provide a prompt or reply to a message with /image")
                     .reply_to(msg.id)
                     .await?;
                 return Ok(());
             }
             
             info!(
-                "User {} ({}) /generate '{}'",
+                "User {} ({}) /image '{}'",
                 user_name, user_id.0, prompt
             );
             
